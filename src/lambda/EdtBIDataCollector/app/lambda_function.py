@@ -128,7 +128,7 @@ class EdtBIDataCollector:
             self.logger.log_error(event="SSM Param Retrieval Failed", error=str(e), job_id=self.job_id)
             raise
    
-    def transfer_evidence_from_edt(
+    def transfer_data_from_edt(
         self,
         source_bucket: str,
         source_key: str,
@@ -221,6 +221,7 @@ class EdtBIDataCollector:
                 source_bucket, source_key, local_path, Config=config
             )
 
+           
             _log(LogLevel.INFO, LogStatus.SUCCESS, "download_complete")
 
             # Extract and validate CSV path from zip
@@ -252,7 +253,7 @@ class EdtBIDataCollector:
                 csv_count=len(csv_files),
             )
 
-            # Upload to EDT bucket
+            # Upload to Bridge bucket
             _log(
                 LogLevel.INFO,
                 LogStatus.IN_PROGRESS,
@@ -285,7 +286,19 @@ class EdtBIDataCollector:
                 raise ValueError(
                     f"Size mismatch after transfer: source={file_size}, dest={dest_size}"
                 )
-
+            else:
+                 #need to archive file just copied
+                 edt_archive_path = f'{source_bucket}/{self.parameters['edt_s3_archive']}'
+                 source_s3_client.copy_object(
+                                    Bucket=edt_archive_path,
+                                    Key=dest_key,
+                                    CopySource={'Bucket': source_bucket, 'Key': source_key}
+                            )
+                 source_s3_client.delete_object(
+                                Bucket=source_bucket,
+                                Key=source_key
+                            )
+                 _log(LogLevel.INFO, LogStatus.SUCCESS, "archived EDT source file")
             return {
                 "success": True,
                 "file_size": file_size,
@@ -436,7 +449,7 @@ def lambda_handler(event, context):
             dest_key = f"{edt_bucket_subfolder}/{source_key}"
 
             edt_bucket_subfolder = ssm_params.get(Constants.EDT_S3_PICKUP_FOLDER, '').strip('/')
-            edt_files = edtBIDataCollector.transfer_evidence_from_edt(source_bucket,source_key,dest_bucket,dest_key,temp_credentials,logger,env_stage,request_id)
+            edt_files = edtBIDataCollector.transfer_data_from_edt(source_bucket,source_key,dest_bucket,dest_key,temp_credentials,logger,env_stage,request_id)
             if edt_files:
                 # Log success and return the response
                 logger.log_success(
