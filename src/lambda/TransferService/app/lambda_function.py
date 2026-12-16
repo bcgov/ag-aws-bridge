@@ -62,7 +62,8 @@ class TransferService:
             self.env_stage = env_stage
             self.logger = logger
             self.job_id = job_id
-            self.ssm_client, self.sqs_client,  self.eventbridge = self._initialize_aws_clients()
+            
+            self.ssm_client, self.sqs_client,  self.eventbridge,self.email_client = self._initialize_aws_clients()
             self.http = self._initialize_http_pool()
             self.parameters = self._get_ssm_parameters()
 
@@ -72,9 +73,8 @@ class TransferService:
         return (
             boto3.client("ssm", region_name=Constants.REGION_NAME, config=config),
             boto3.client('sqs', region_name=Constants.REGION_NAME, config=config),
-            #boto3.resource("dynamodb", region_name=Constants.REGION_NAME).Table(Constants.AGENCY_LOOKUP_TABLE_NAME),
-            #boto3.resource("dynamodb", region_name=Constants.REGION_NAME).Table(Constants.NOTIFICATION_MATRIX_TABLE),
-            boto3.client('events',region_name=Constants.REGION_NAME)
+            boto3.client('events',region_name=Constants.REGION_NAME),
+            boto3.client('ses', region_name=Constants.REGION_NAME)
         )
     
 
@@ -169,6 +169,27 @@ class TransferService:
             else:
                 break
         return input_file_name
+    def get_access_token(self, tenant_id, client_id, client_secret):
+        """ Authenticate with Azure AD and get OAuth token for Microsoft Graph API
+    
+        Args:
+        tenant_id: Azure AD Tenant ID
+        client_id: Azure AD Application (Client) ID
+        client_secret: Azure AD Client Secret (decrypted from SecureString)
+        """
+        url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
+    
+        data = {
+        'grant_type': 'client_credentials',
+        'client_id': client_id,
+        'client_secret': client_secret,  # Using decrypted secret from SSM
+        'scope': 'https://graph.microsoft.com/.default'
+        }
+    
+        response = self.http.post(url, data=data, timeout=10)
+        response.raise_for_status()
+    
+        return response.json()['access_token']   
     
     def sendEmail(self, job_id:str, destination_emails:list[str], source_email:str, triggerQueue:str, subject_line:str, body_text:str, access_token:str)->bool:
         """
@@ -255,21 +276,26 @@ def lambda_handler(event, context):
    
     env_stage = os.environ.get('ENV_STAGE', 'dev-test')
     bridge_file_name = ""
+    destination_email = ssm_params[f'/{transferService.env_stage}/bridge/transfer/destination_email']
+    source_email = ssm_params[f'/{transferService.env_stage}/bridge/transfer/source_email']
+    tenant_id = ssm_params[f'/{transferService.env_stage}/bridge/notifications/azure_email_tenant']
+    client_id = ssm_params[f'/{transferService.env_stage}/bridge/notifications/azure_email_client']
+    client_secret = ssm_params[ f'/{transferService.env_stage}/bridge/notifications/azure_email_secret']
+    access_token = transferService.get_access_token(tenant_id=tenant_id, client_id=client_id, client_secret=client_secret)
     if not event.get("Records"):
         logger.log(event="SQS Poll", status=Constants.IN_PROGRESS, 
         message="No messages in queue", job_id=context.aws_request_id)
         return {'statusCode': Constants.HTTP_OK_CODE, 'body': 'No messages to process'}
-
+        
     for record in event["Records"]:
         attrs = record.get('messageAttributes', {})
         queue_arn = record['eventSourceARN']
         if 'file_name' in attrs:
             attr = attrs['file_name']
             bridge_file_name = attr['stringValue'] if attr['dataType'] == 'String' else attr.get('binaryValue')
-
     
-    # copy from bridge s3 to ag unc with smb, archive
-    try:
+        # copy from bridge s3 to ag unc with smb, archive
+        try:
             transferService = TransferService(logger, request_id, ssm_client, env_stage)
             ssm_params = transferService._get_ssm_parameters()
             sent_email_flag = False
@@ -277,13 +303,15 @@ def lambda_handler(event, context):
             # Log the start of the function
             logger.log_start(event=Constants.PROCESS_NAME, job_id=request_id)
             smb_folder_path = f'{ssm_params['']//{ssm_params['']}}'
-            local_file = ""
+            
             smb_connection  = transferService._get_smb_connection(ssm_params)
 
             target_file_names = smb_connection.listdir(smb_folder_path)
             bridge_file_name = transferService.dedup_file_name(target_file_names, bridge_file_name)
             send_email_flag_failure = ssm_params[f'/{transferService.env_stage}/bridge/transfer/email_on_failure_flag']
             send_email_flag_success = ssm_params[f'/{transferService.env_stage}/bridge/transfer/email_on_success_flag']
+            destination_email = ""
+            source_email = ""
             if bridge_file_name and target_file_names:
                 with smb_connection.open_file(smb_folder_path, mode="rb") as dst, \
                 open(bridge_file_name, "wb") as src:
@@ -295,40 +323,31 @@ def lambda_handler(event, context):
 
             logger.log(event="Send file to AG share", status=Constants.IN_PROGRESS, 
                     message="File sent successfully", job_id=context.aws_request_id)
+           
+            body_text = ""
             if send_email_flag_success and send_email_flag_success == "Y" :
-                 sent_email_flag = transferService.sendEmail(request_id,)
+                 body_text = body_text + "File transfer successful"
+                 sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer successful",body_text,access_token)
+                
+            elif send_email_flag_failure and send_email_flag_failure == "Y":
+                body_text = body_text + "File transfer failed"
+                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer unsuccessful",body_text,access_token)
 
             if sent_email_flag and sent_email_flag == True:
                           logger.log(event="Sending email", status=Constants.IN_PROGRESS, 
                                              message="File sent successfully", job_id=context.aws_request_id)
             
-
             result = {"statusCode": 200, "body": "Success transferring file from Bridge to AG UNC.Email sent"}
             
             return result
-    except Exception as e:
-        print(f"Error sending file: {e}")
-        if send_email_flag_failure and send_email_flag_failure == "Y" :
-            sent_email_flag = transferService.sendEmail(request_id,)
+        except Exception as e:
+            print(f"Error sending file: {e}")
+            if send_email_flag_failure and send_email_flag_failure == "Y" :
+                sent_email_flag = transferService.sendEmail(request_id,)
 
-        if sent_email_flag and sent_email_flag == True:
-              logger.log(event="Sending email", status=Constants.ERROR, 
+            if sent_email_flag and sent_email_flag == True:
+                  logger.log(event="Sending email", status=Constants.ERROR, 
                                  message="File not sent successfully", job_id=context.aws_request_id)
-        result = {"statusCode": 200, "body": "Exception in transferring Bridge file to AG UNC, email sent."}
-
-        return result
-
-    except Exception as e:
-        logger.log_error(
-            event="SSM Param Retrieval",
-            error=e,
-            job_id=context.aws_request_id
-        )
-        return {
-            'statusCode': 500,
-            'body': json.dumps({
-                'message': 'Error retrieving parameters',
-                'error': str(e)
-            })
-        }
+            result = {"statusCode": 200, "body": "Exception in transferring Bridge file to AG UNC, email sent."}
+            return result
     
