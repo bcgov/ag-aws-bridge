@@ -96,7 +96,9 @@ class TransferService:
             f'/{self.env_stage}/bridge/transfer/email_on_success_flag',
             f'/{self.env_stage}/bridge/transfer/email_on_failure_address',
             f'/{self.env_stage}/bridge/transfer/email_on_success_address',
-            
+            f'/{self.env_stage}/bridge/transfer/smb_hostname',
+            f'/{self.env_stage}/bridge/transfer/smb_domain',
+            f'/{self.env_stage}/bridge/transfer/smb_port'
             ]
         
         try:
@@ -142,11 +144,11 @@ class TransferService:
                 job_id=self.job_id
             )
             smb_connection = smbclient.Connection(
-                hostname=ssm_parameters['f{self.env_stage}/smb_hostname'],
-                username=ssm_parameters['f{self.env_stage}/smb_username'],
-                password=ssm_parameters['f{self.env_stage}/smb_password'],
-                domain=ssm_parameters['f{self.env_stage}/smb_domain'],
-                port=445
+                hostname=ssm_parameters[f'/{self.env_stage}/bridge/transfer/smb_hostname'],
+                username=ssm_parameters[f'/{self.env_stage}/bridge/transfer/smb_username'],
+                password=ssm_parameters[f'/{self.env_stage}/bridge/transfer/smb_password'],
+                domain=ssm_parameters[f'/{self.env_stage}/bridge/transfer/smb_domain'],
+                port=ssm_parameters[f'/{self.env_stage}/bridge/transfer/smb_port']
 
             )
             return smb_connection
@@ -270,11 +272,11 @@ def lambda_handler(event, context):
 
     # Initialize AWS SSM client
     config = Config(connect_timeout=5, retries={"max_attempts": 5, "mode": "standard"})
-    ssm_client = boto3.client("ssm", region_name="ca-central-1", config=config)
+    ssm_client = boto3.client("ssm", region_name=f'{Constants.AWS_REGION}', config=config)
     #logger.log(event="checkpoint", status=LogStatus.IN_PROGRESS, message="After [ssm init]")
     sqs = boto3.client('sqs')
    
-    env_stage = os.environ.get('ENV_STAGE', 'dev-test')
+    
     bridge_file_name = ""
     destination_email = ssm_params[f'/{transferService.env_stage}/bridge/transfer/destination_email']
     source_email = ssm_params[f'/{transferService.env_stage}/bridge/transfer/source_email']
@@ -338,16 +340,38 @@ def lambda_handler(event, context):
                                              message="File sent successfully", job_id=context.aws_request_id)
             
             result = {"statusCode": 200, "body": "Success transferring file from Bridge to AG UNC.Email sent"}
-            
+            transferService.logger.log_success(
+                event="Transfer Service End",
+                message="Successfully completed execution",
+                job_id=context.aws_request_id
+            )
+
             return result
         except Exception as e:
             print(f"Error sending file: {e}")
             if send_email_flag_failure and send_email_flag_failure == "Y" :
-                sent_email_flag = transferService.sendEmail(request_id,)
+                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge Transfer Unsuccessful",body_text,access_token)
 
             if sent_email_flag and sent_email_flag == True:
                   logger.log(event="Sending email", status=Constants.ERROR, 
                                  message="File not sent successfully", job_id=context.aws_request_id)
             result = {"statusCode": 200, "body": "Exception in transferring Bridge file to AG UNC, email sent."}
-            return result
+            error_message_inner = str(e)
+            logger.log(
+            event=event,
+            level=LogLevel.ERROR,
+            status=LogStatus.FAILURE,
+            message="bridge_data_transferor_failure_exception",
+            context_data={
+                "env_stage": env_stage,
+                "job_id": request_id,
+                "error": error_message_inner,
+                },
+            )
+        
+            return {
+            'success': False,
+            'error': error_message_inner
+            }
+            
     
