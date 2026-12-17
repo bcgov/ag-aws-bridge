@@ -193,7 +193,7 @@ class TransferService:
     
         return response.json()['access_token']   
     
-    def sendEmail(self, job_id:str, destination_emails:list[str], source_email:str, triggerQueue:str, subject_line:str, body_text:str, access_token:str)->bool:
+    def sendEmail(self, job_id:str, destination_emails:list[str], source_email:str, triggerQueue:str, subject_line:str, body_text:str, access_token:str, destination_email:str)->bool:
         """
         Send email via Microsoft Graph API
         Args:
@@ -205,7 +205,7 @@ class TransferService:
         """
        # Create the email message
         url = f"https://graph.microsoft.com/v1.0/users/{source_email}/sendMail"
-
+        html_body_text = ""
         headers = {
         'Authorization': f'Bearer {access_token}',
         'Content-Type': 'application/json'
@@ -217,22 +217,30 @@ class TransferService:
                 {'emailAddress': {'address': email}} 
                 for email in destination_emails
             ]
-            email_message = {
-            'message': {
-            'subject': subject_line,
-            'body': {
-                'contentType': 'Text',
-                'content': body_text
-                },
-                'toRecipients': to_recipients
-                },
-            'internetMessageHeaders': [
-                {  
-                    'name': 'x-ms-exchange-organization-encryptmessage',
-                    'value': 'true'
-                }
-            ]
-            }
+            
+            response = self.email_client.send_email( 
+                        Source=source_email,  # Must be verified
+                        Destination={'ToAddresses': [destination_email]},
+                        Message={
+                        'Subject': {'Data': subject_line},
+                        'Body': {
+                        'Text': {'Data': body_text},
+                        'Html': {'Data': html_body_text} if html_body_text else None
+                            }
+                        }
+                        )
+
+            if response:
+                    try:
+                        if response['ResponseMetadata']['HTTPStatusCode'] == 200:
+                            return True
+                    except Exception as emailError:
+                            self.logger.log_error(
+                            event="Sending email failed.",
+                            error=emailError,
+                            job_id=job_id
+                            )
+                    return False  # Abort processing early
             self.logger.log_success(event="Sending email succeeded.", job_id=job_id)
             return True
         except Exception as e:
@@ -329,17 +337,17 @@ def lambda_handler(event, context):
             body_text = ""
             if send_email_flag_success and send_email_flag_success == "Y" :
                  body_text = body_text + "File transfer successful"
-                 sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer successful",body_text,access_token)
+                 sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer successful",body_text,access_token,destination_email)
                 
             elif send_email_flag_failure and send_email_flag_failure == "Y":
                 body_text = body_text + "File transfer failed"
-                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer unsuccessful",body_text,access_token)
+                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge File Transfer unsuccessful",body_text,access_token,destination_email)
 
             if sent_email_flag and sent_email_flag == True:
                           logger.log(event="Sending email", status=Constants.IN_PROGRESS, 
                                              message="File sent successfully", job_id=context.aws_request_id)
             
-            result = {"statusCode": 200, "body": "Success transferring file from Bridge to AG UNC.Email sent"}
+            result = {"statusCode": Constants.HTTP_OK_CODE, "body": "Success transferring file from Bridge to AG UNC.Email sent"}
             transferService.logger.log_success(
                 event="Transfer Service End",
                 message="Successfully completed execution",
@@ -350,7 +358,7 @@ def lambda_handler(event, context):
         except Exception as e:
             print(f"Error sending file: {e}")
             if send_email_flag_failure and send_email_flag_failure == "Y" :
-                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge Transfer Unsuccessful",body_text,access_token)
+                sent_email_flag = transferService.sendEmail(request_id,destination_email, source_email, "","Bridge Transfer Unsuccessful",body_text,access_token,destination_email)
 
             if sent_email_flag and sent_email_flag == True:
                   logger.log(event="Sending email", status=Constants.ERROR, 
