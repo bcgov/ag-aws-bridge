@@ -217,22 +217,35 @@ class TransferService:
                 {'emailAddress': {'address': email}} 
                 for email in destination_emails
             ]
-            
-            response = self.email_client.send_email( 
-                        Source=source_email,  # Must be verified
-                        Destination={'ToAddresses': [destination_email]},
-                        Message={
-                        'Subject': {'Data': subject_line},
-                        'Body': {
-                        'Text': {'Data': body_text},
-                        'Html': {'Data': html_body_text} if html_body_text else None
-                            }
+
+            email_message = {
+                'message': {
+                    'subject': subject_line,
+                    'body': {
+                        'contentType': 'Text',
+                        'content': body_text
+                    },
+                    'toRecipients': [],       # Required by Graph API - must be present but can be empty
+                    'bccRecipients': to_recipients,
+                    'internetMessageHeaders': [   
+                        {
+                            'name': 'x-ms-exchange-organization-encryptmessage',
+                            'value': 'true'
                         }
-                        )
+                    ]
+                }
+            }
+            
+            response = self.http.request(method="POST",
+                url = url,
+                headers=headers,
+                body=json.dumps(email_message).encode("utf-8")   
+            )
 
             if response:
                     try:
                         if response['ResponseMetadata']['HTTPStatusCode'] == 200:
+                            self.logger.log_success(event="Sending email succeeded.", job_id=job_id)
                             return True
                     except Exception as emailError:
                             self.logger.log_error(
@@ -241,8 +254,8 @@ class TransferService:
                             job_id=job_id
                             )
                     return False  # Abort processing early
-            self.logger.log_success(event="Sending email succeeded.", job_id=job_id)
-            return True
+          
+           
         except Exception as e:
             self.logger.log_error(
                 event="Sending email failed.",
